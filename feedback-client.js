@@ -51,12 +51,64 @@
         });
         const data = await response.json();
         if (!response.ok || data.ok !== true || data.saved !== true || data.receipt_id !== record.session) {
-          return { ok: false, saved: false, reason: 'no-matching-receipt' };
+          return { ok: false, saved: false, reason: data.error === 'session_conflict' ? 'session-conflict' : 'no-matching-receipt' };
         }
         return { ok: true, saved: true, receipt_id: data.receipt_id };
       }
     });
   }
 
-  return Object.freeze({ normalizeBase, endpoint, createClient });
+  function freezeDeep(value) {
+    if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+      Object.values(value).forEach(freezeDeep);
+      Object.freeze(value);
+    }
+    return value;
+  }
+
+  function createSubmissionState() {
+    let phase = 'editing';
+    let payload = null;
+    let receipt = '';
+    let attempts = 0;
+    return Object.freeze({
+      get phase() { return phase; },
+      get payload() { return payload; },
+      get receipt() { return receipt; },
+      get attempted() { return attempts > 0; },
+      beginCheck() {
+        if (['checking', 'sending', 'saved', 'conflict'].includes(phase)) return false;
+        phase = 'checking';
+        return true;
+      },
+      beginPost(candidate) {
+        if (phase !== 'checking') throw new Error('Submission must check its connection first');
+        if (!payload) {
+          if (!candidate || typeof candidate.session !== 'string') throw new Error('Missing submission record');
+          payload = freezeDeep(JSON.parse(JSON.stringify(candidate)));
+        }
+        attempts++;
+        phase = 'sending';
+        return payload;
+      },
+      fail(reason) {
+        if (phase === 'saved') return;
+        phase = reason === 'session-conflict' && payload ? 'conflict' : payload ? 'uncertain' : 'editing';
+      },
+      accept(result) {
+        if (!payload || !result || result.ok !== true || result.saved !== true || result.receipt_id !== payload.session) {
+          if (phase !== 'saved') phase = payload ? 'uncertain' : 'editing';
+          return false;
+        }
+        receipt = result.receipt_id;
+        phase = 'saved';
+        return true;
+      },
+      endState() {
+        return receipt ? 'saved' : payload ? 'uncertain' : 'not-submitted';
+      }
+    });
+  }
+
+  return Object.freeze({ normalizeBase, endpoint, createClient, createSubmissionState });
 });
